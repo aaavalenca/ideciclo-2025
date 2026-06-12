@@ -1,156 +1,177 @@
+import Map, { Layer, NavigationControl, Source } from "react-map-gl";
+import "mapbox-gl/dist/mapbox-gl.css";
+import { useMemo } from "react";
 
-import {
-  MapContainer,
-  TileLayer,
-  Polyline,
-  Polygon,
-  useMap,
-} from "react-leaflet";
-import "leaflet/dist/leaflet.css";
-import { LatLngExpression, LatLngBounds } from "leaflet";
-import { Segment } from "@/types";
-import { useEffect } from "react";
+import type { Segment } from "@/types";
 
 interface CityMapProps {
   segments: Segment[];
   className?: string;
-  containerWidth?: number; // Add this to trigger re-render when splitter changes
-}
-
-interface FitBoundsProps {
-  segments: Segment[];
   containerWidth?: number;
 }
 
-const FitBounds = ({ segments, containerWidth }: FitBoundsProps) => {
-  const map = useMap();
+const CityMap = ({ segments, className }: CityMapProps) => {
+  const token = import.meta.env.VITE_MAPBOX_ACCESS_TOKEN;
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      map.invalidateSize(); // Force map to recalculate its size
-      
-      const allCoords: LatLngExpression[] = [];
+  // Filter visible segments
+  const visibleSegments = useMemo(() => 
+    segments?.filter(segment => !segment.parent_segment_id) || [], 
+    [segments]
+  );
 
-      // Filter out child segments for map display - only show parent merged segments or non-merged segments
-      const visibleSegments = segments.filter(segment => !segment.parent_segment_id);
+  // Convert segments to GeoJSON
+  const geojsonData = useMemo(
+    () => ({
+      type: "FeatureCollection" as const,
+      features: visibleSegments.map((segment) => ({
+        type: "Feature" as const,
+        properties: {
+          id: segment.id,
+          name: segment.name,
+          type: segment.type,
+        },
+        geometry: segment.geometry,
+      })),
+    }),
+    [visibleSegments]
+  );
 
-      visibleSegments.forEach((segment) => {
-        const geom = segment.geometry;
+  const extractLineCoordinates = (geometry: unknown): number[][] => {
+    if (!geometry || typeof geometry !== "object" || !("type" in geometry)) {
+      return [];
+    }
 
-        if (geom.type === "LineString") {
-          allCoords.push(
-            ...geom.coordinates.map(
-              (coord) => [coord[1], coord[0]] as LatLngExpression
+    const typedGeometry = geometry as { type?: string; coordinates?: unknown };
+
+    if (typedGeometry.type === "LineString" && Array.isArray(typedGeometry.coordinates)) {
+      return typedGeometry.coordinates.filter(
+        (coordinate): coordinate is number[] =>
+          Array.isArray(coordinate) &&
+          coordinate.length >= 2 &&
+          typeof coordinate[0] === "number" &&
+          typeof coordinate[1] === "number"
+      );
+    }
+
+    if (typedGeometry.type === "MultiLineString" && Array.isArray(typedGeometry.coordinates)) {
+      return typedGeometry.coordinates.flatMap((line) =>
+        Array.isArray(line)
+          ? line.filter(
+              (coordinate): coordinate is number[] =>
+                Array.isArray(coordinate) &&
+                coordinate.length >= 2 &&
+                typeof coordinate[0] === "number" &&
+                typeof coordinate[1] === "number"
             )
-          );
-        } else if (geom.type === "MultiLineString") {
-          geom.coordinates.forEach((line) => {
-            allCoords.push(
-              ...line.map((coord) => [coord[1], coord[0]] as LatLngExpression)
-            );
-          });
-        } else if (geom.type === "Polygon") {
-          geom.coordinates.forEach((ring) => {
-            allCoords.push(
-              ...ring.map((coord) => [coord[1], coord[0]] as LatLngExpression)
-            );
-          });
-        }
-      });
+          : []
+      );
+    }
 
-      if (allCoords.length > 0) {
-        const bounds = new LatLngBounds(allCoords);
-        map.fitBounds(bounds, { padding: [20, 20] });
-      }
-    }, 100); // Small delay to ensure DOM has updated
+    return [];
+  };
 
-    return () => clearTimeout(timer);
-  }, [segments, containerWidth, map]);
+  const bounds = useMemo(() => {
+    const coordinates = visibleSegments.flatMap((segment) =>
+      extractLineCoordinates(segment.geometry)
+    );
 
-  return null;
-};
+    if (coordinates.length < 2) return null;
 
-const CityMap = ({ segments, className, containerWidth }: CityMapProps) => {
-  const defaultCenter: LatLngExpression = [-7.9845551, -34.8556378];
+    const [firstLng, firstLat] = coordinates[0];
+    let minLng = firstLng;
+    let maxLng = firstLng;
+    let minLat = firstLat;
+    let maxLat = firstLat;
 
-  // Filter out child segments for map display - only show parent merged segments or non-merged segments
-  const visibleSegments = segments.filter(segment => !segment.parent_segment_id);
+    for (const [lng, lat] of coordinates) {
+      minLng = Math.min(minLng, lng);
+      maxLng = Math.max(maxLng, lng);
+      minLat = Math.min(minLat, lat);
+      maxLat = Math.max(maxLat, lat);
+    }
+
+    const lngPadding = Math.max((maxLng - minLng) * 0.12, 0.003);
+    const latPadding = Math.max((maxLat - minLat) * 0.12, 0.003);
+
+    return [
+      [minLng - lngPadding, minLat - latPadding],
+      [maxLng + lngPadding, maxLat + latPadding],
+    ] as [[number, number], [number, number]];
+  }, [visibleSegments]);
+
+  const layerStyle = {
+    id: "segments",
+    type: "line" as const,
+    paint: {
+      "line-color": [
+        "match",
+        ["get", "type"],
+        "Ciclovia",
+        "#3b82f6",
+        "Ciclofaixa",
+        "#8b5cf6",
+        "Ciclorrota",
+        "#10b981",
+        "Compartilhada",
+        "#ef4444",
+        "#6b7280",
+      ],
+      "line-width": 3,
+    },
+  };
+
+  if (!segments || !Array.isArray(segments)) {
+    return (
+      <div className={className}>
+        <div className="w-full h-96 rounded shadow bg-gray-100 flex items-center justify-center">
+          <p>Carregando mapa...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!token) {
+    return (
+      <div className={className}>
+        <div className="w-full h-96 bg-gray-100 border-2 border-dashed border-gray-300 flex items-center justify-center rounded">
+          <div className="text-center text-gray-500">
+            <p className="text-lg font-medium">Token do Mapbox não configurado</p>
+            <p className="text-sm">Adicione VITE_MAPBOX_ACCESS_TOKEN no arquivo .env</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={className}>
-      <MapContainer
-        className="w-full h-96 rounded shadow"
-        center={defaultCenter}
-        zoom={13}
+      <Map
+        mapboxAccessToken={token}
+        initialViewState={
+          bounds
+            ? {
+                bounds,
+                fitBoundsOptions: {
+                  padding: 42,
+                },
+              }
+            : {
+                longitude: -34.8556378,
+                latitude: -7.9845551,
+                zoom: 13,
+              }
+        }
+        style={{ width: "100%", height: "384px" }}
+        mapStyle="mapbox://styles/mapbox/streets-v12"
+        scrollZoom={false}
       >
-        <TileLayer
-          attribution='&copy; <a href="http://osm.org/copyright">OpenStreetMap</a>'
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-        />
-
-        {visibleSegments.map((segment) => {
-          try {
-            const geom = segment.geometry;
-            const colorMap = {
-              Ciclovia: "blue",
-              Ciclofaixa: "purple",
-              Ciclorrota: "green",
-              Compartilhada: "red",
-            };
-
-            const color = colorMap[segment.type] || "gray";
-
-            if (geom.type === "LineString") {
-              const coordinates = geom.coordinates.map(
-                (coord: number[]) => [coord[1], coord[0]] as LatLngExpression
-              );
-
-              return (
-                <Polyline
-                  key={segment.id}
-                  positions={coordinates}
-                  pathOptions={{ color }}
-                />
-              );
-            } else if (geom.type === "MultiLineString") {
-              return geom.coordinates.map((line: number[][], idx: number) => {
-                const coordinates = line.map(
-                  (coord: number[]) => [coord[1], coord[0]] as LatLngExpression
-                );
-
-                return (
-                  <Polyline
-                    key={`${segment.id}-${idx}`}
-                    positions={coordinates}
-                    pathOptions={{ color }}
-                  />
-                );
-              });
-            } else if (geom.type === "Polygon") {
-              const coordinates = geom.coordinates.map((ring: number[][]) =>
-                ring.map(
-                  (coord: number[]) => [coord[1], coord[0]] as LatLngExpression
-                )
-              );
-
-              return (
-                <Polygon
-                  key={segment.id}
-                  positions={coordinates}
-                  pathOptions={{ color: "green" }}
-                />
-              );
-            } else {
-              return null;
-            }
-          } catch (error) {
-            console.error("Invalid geometry for segment", segment.id, error);
-            return null;
-          }
-        })}
-
-        <FitBounds segments={segments} containerWidth={containerWidth} />
-      </MapContainer>
+        <NavigationControl position="top-right" showCompass={false} />
+        {visibleSegments.length > 0 && (
+          <Source id="segments-source" type="geojson" data={geojsonData}>
+            <Layer {...layerStyle} />
+          </Source>
+        )}
+      </Map>
     </div>
   );
 };

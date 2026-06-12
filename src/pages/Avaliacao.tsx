@@ -1,17 +1,18 @@
-import { useState, useEffect } from "react";
-import { useNavigate, useLocation } from "react-router-dom";
-import { City, Segment } from "@/types";
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { calcDownloadUrl, formDownloadUrl, manualDownloadUrl } from "@/constants/siteLinks";
+import { fetchCities, fetchStates } from "@/services/api";
+import { fetchAllStoredCities } from "@/services/database";
+import { City, IBGECity, IBGEState } from "@/types";
 import { Button } from "@/components/ui/button";
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { useToast } from "@/hooks/use-toast";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { AlertCircle, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
+  CheckCircle2,
+  Download,
+  FileText,
+  Loader2,
+  MapPin,
+  TrendingUp,
+} from "lucide-react";
 import {
   Select,
   SelectContent,
@@ -19,260 +20,528 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Label } from "@/components/ui/label";
-import { Link } from "react-router-dom";
-import EvaluationTableSortableWrapper from "@/components/EvaluationTableSortableWrapper";
 import {
-  fetchUniqueStatesFromDB,
-  fetchCitiesByState,
-  fetchSegmentsByCity,
-} from "@/services/database";
+  clearPersistedCityData,
+  getPersistedCityData,
+  setPersistedCityData,
+} from "@/utils/persistedCityData";
+import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/useAuth";
+import type { AuthPermission } from "@/types/auth";
+
+interface PersistedCityData {
+  cityId: string;
+  cityName: string;
+  stateName: string;
+}
+
+interface SelectedCityActionState extends PersistedCityData {
+  stateId: string;
+  storedCity: City | null;
+}
+
+const EVALUATION_MODULES = new Set([
+  "avaliacao_estrutura_cicloviaria",
+  "refinamento_dados_cidade",
+] as const);
+
+const normalizeScopeValue = (value?: string | null) =>
+  typeof value === "string" && value.trim().length > 0 ? value.trim().toLowerCase() : "";
+
+const isEvaluationPermission = (permission: AuthPermission) =>
+  permission.role === "admin_global" ||
+  permission.role === "admin_estado" ||
+  permission.role === "admin_cidade" ||
+  permission.role === "visualizador" ||
+  (permission.module !== null && EVALUATION_MODULES.has(permission.module));
+
+const matchesRegionalScope = (
+  permission: AuthPermission,
+  stateCode?: string,
+  cityName?: string
+) => {
+  const permissionState = normalizeScopeValue(permission.state);
+  const permissionCity = normalizeScopeValue(permission.city);
+  const requestedState = normalizeScopeValue(stateCode);
+  const requestedCity = normalizeScopeValue(cityName);
+
+  if (permissionState && requestedState && permissionState !== requestedState) {
+    return false;
+  }
+
+  if (permissionCity && requestedCity && permissionCity !== requestedCity) {
+    return false;
+  }
+
+  return true;
+};
 
 const Avaliacao = () => {
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [cities, setCities] = useState<City[]>([]);
-  const [selectedCityId, setSelectedCityId] = useState<string>("");
-  const [selectedCity, setSelectedCity] = useState<City | null>(null);
-  const [segments, setSegments] = useState<Segment[]>([]);
-  const [states, setStates] = useState<{ id: string; name: string }[]>([]);
-  const [selectedState, setSelectedState] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
-  const [isCityCardVisible, setIsCityCardVisible] = useState<boolean>(true);
   const navigate = useNavigate();
-  const location = useLocation();
   const { toast } = useToast();
+  const { isAuthenticated, openLoginModal, canAccess, permissions } = useAuth();
+  const [states, setStates] = useState<IBGEState[]>([]);
+  const [cities, setCities] = useState<IBGECity[]>([]);
+  const [storedCitiesById, setStoredCitiesById] = useState<Record<string, City>>({});
+  const [selectedStateId, setSelectedStateId] = useState("");
+  const [selectedStateCode, setSelectedStateCode] = useState("");
+  const [selectedCityOption, setSelectedCityOption] = useState("");
+  const [selectedCityAction, setSelectedCityAction] =
+    useState<SelectedCityActionState | null>(null);
+  const [activeCity, setActiveCity] = useState<PersistedCityData | null>(null);
+  const [isLoadingOptions, setIsLoadingOptions] = useState(true);
+  const [isLoadingCities, setIsLoadingCities] = useState(false);
 
-  // Load saved state and city on initial render
   useEffect(() => {
-    const savedState = sessionStorage.getItem("selectedState");
-    const savedCityId = sessionStorage.getItem("selectedCityId");
+    const loadOptions = async () => {
+      try {
+        setIsLoadingOptions(true);
+        const [statesData, storedCities] = await Promise.all([
+          fetchStates(),
+          fetchAllStoredCities(),
+        ]);
 
-    if (savedState) {
-      setSelectedState(savedState);
-    }
+        setStates(statesData);
+        setStoredCitiesById(
+          storedCities.reduce<Record<string, City>>((accumulator, storedCity) => {
+            accumulator[storedCity.id] = storedCity;
+            return accumulator;
+          }, {})
+        );
 
-    if (savedCityId) {
-      setSelectedCityId(savedCityId);
-    }
-  }, []);
-
-  // Fetch states from DB
-  useEffect(() => {
-    const fetchStates = async () => {
-      const uniqueStates = await fetchUniqueStatesFromDB();
-      setStates(uniqueStates);
+        const storedData = getPersistedCityData();
+        if (storedData) {
+          const parsedData = JSON.parse(storedData) as Partial<PersistedCityData>;
+          if (parsedData.cityId && parsedData.cityName && parsedData.stateName) {
+            setActiveCity({
+              cityId: parsedData.cityId,
+              cityName: parsedData.cityName,
+              stateName: parsedData.stateName,
+            });
+          }
+        }
+      } catch (error) {
+        console.error("Erro ao carregar opções da avaliação:", error);
+        toast({
+          title: "Erro",
+          description: "Não foi possível carregar os estados e cidades agora.",
+          variant: "destructive",
+        });
+      } finally {
+        setIsLoadingOptions(false);
+      }
     };
 
-    fetchStates();
-  }, []);
+    loadOptions();
+  }, [toast]);
 
-  // Fetch cities when state is selected
-  useEffect(() => {
-    if (selectedState) {
-      const fetchCities = async () => {
-        setIsLoading(true);
-        try {
-          const data = await fetchCitiesByState(selectedState);
+  const etapas = useMemo(
+    () => [
+      {
+        id: 1,
+        title: "Aprimorar Dados",
+        subtitle: "Revise a cidade",
+        description:
+          "Ajuste nomes, tipologias, classificações e a composição dos trechos antes da avaliação.",
+        icon: Download,
+        color: "#EFC345",
+        route: "/avaliacao/refinar-dados",
+      },
+      {
+        id: 2,
+        title: "Selecionar um Trecho",
+        subtitle: "Escolha a estrutura",
+        description:
+          "Defina qual trecho será avaliado. O formulário só abre a partir dessa seleção.",
+        icon: MapPin,
+        color: "#5AC2E1",
+        route: "/avaliacao/escolher-estrutura",
+      },
+      {
+        id: 3,
+        title: "Ver Resultados",
+        subtitle: "Confira o índice",
+        description:
+          "Visualize a nota calculada, o IDECICLO da cidade e os trechos já avaliados.",
+        icon: TrendingUp,
+        color: "#F59E0B",
+        route: "/avaliacao/resultados",
+      },
+    ],
+    []
+  );
 
-          if (data.length === 0) {
-            setError("Nenhuma cidade encontrada para este estado");
-            return;
-          }
+  const relevantPermissions = useMemo(
+    () => permissions.filter(isEvaluationPermission),
+    [permissions]
+  );
 
-          setCities(data);
-
-          // If we have a saved city ID, load its segments after cities are loaded
-          const savedCityId = sessionStorage.getItem("selectedCityId");
-          if (savedCityId) {
-            const city = data.find((c) => c.id === savedCityId);
-            if (city) {
-              setSelectedCity(city);
-              fetchSegmentsForCity(savedCityId);
-            }
-          }
-        } catch (error) {
-          console.error("Error fetching cities:", error);
-          setError("Erro ao carregar cidades");
-        } finally {
-          setIsLoading(false);
-        }
-      };
-
-      fetchCities();
+  const availableStates = useMemo(() => {
+    if (!isAuthenticated) return states;
+    if (relevantPermissions.some((permission) => permission.role === "admin_global")) {
+      return states;
     }
-  }, [selectedState]);
 
-  const handleStateChange = (value: string) => {
-    setSelectedState(value);
-    setSelectedCityId("");
-    setSelectedCity(null);
-    setSegments([]);
+    return states.filter((state) =>
+      relevantPermissions.some((permission) => matchesRegionalScope(permission, state.sigla))
+    );
+  }, [isAuthenticated, relevantPermissions, states]);
 
-    // Save to sessionStorage
-    sessionStorage.setItem("selectedState", value);
-    sessionStorage.removeItem("selectedCityId");
+  const formatLastDownload = (storedCity?: City | null) => {
+    const rawDate = storedCity?.updated_at || storedCity?.created_at;
+    if (!rawDate) return "Ainda não baixada";
+
+    return new Intl.DateTimeFormat("pt-BR", {
+      dateStyle: "short",
+      timeStyle: "short",
+    }).format(new Date(rawDate));
   };
 
-  const handleCityChange = (value: string) => {
-    setSelectedCityId(value);
-    const city = cities.find((c) => c.id === value) || null;
-    setSelectedCity(city);
+  const handleSelectionStateChange = async (stateId: string) => {
+    setSelectedStateId(stateId);
+    setSelectedCityOption("");
+    setSelectedCityAction(null);
+    setCities([]);
 
-    // Save to sessionStorage
-    sessionStorage.setItem("selectedCityId", value);
+    const selectedState = states.find((state) => state.id.toString() === stateId);
+    setSelectedStateCode(selectedState?.sigla || "");
 
-    if (value) {
-      fetchSegmentsForCity(value);
-    } else {
-      setSegments([]);
-    }
-  };
+    if (!stateId) return;
 
-  const fetchSegmentsForCity = async (cityId: string) => {
-    setIsLoading(true);
     try {
-      const data = await fetchSegmentsByCity(cityId);
-      setSegments(data);
+      setIsLoadingCities(true);
+      const citiesData = await fetchCities(stateId);
+      const filteredCities =
+        !isAuthenticated ||
+        relevantPermissions.some((permission) => permission.role === "admin_global")
+          ? citiesData
+          : citiesData.filter((city) =>
+              relevantPermissions.some((permission) =>
+                matchesRegionalScope(permission, selectedState?.sigla, city.nome)
+              )
+            );
+
+      setCities(filteredCities);
     } catch (error) {
-      console.error("Error fetching segments:", error);
-      setError("Erro ao carregar segmentos");
+      console.error("Erro ao carregar cidades:", error);
+      toast({
+        title: "Erro",
+        description: "Não foi possível carregar as cidades deste estado.",
+        variant: "destructive",
+      });
     } finally {
-      setIsLoading(false);
+      setIsLoadingCities(false);
     }
   };
 
-  const handleBackToStart = () => {
-    navigate("/");
+  const handleSelectionCityChange = (cityIdValue: string) => {
+    setSelectedCityOption(cityIdValue);
+
+    const cityData = cities.find((city) => city.id.toString() === cityIdValue);
+    if (!cityData || !selectedStateId || !selectedStateCode) {
+      setSelectedCityAction(null);
+      return;
+    }
+
+    setSelectedCityAction({
+      cityId: cityIdValue,
+      cityName: cityData.nome,
+      stateId: selectedStateId,
+      stateName: selectedStateCode,
+      storedCity: storedCitiesById[cityIdValue] || null,
+    });
+  };
+
+  const handleActivateCity = () => {
+    if (!selectedCityAction) return;
+
+    const nextCity = {
+      cityId: selectedCityAction.cityId,
+      cityName: selectedCityAction.cityName,
+      stateName: selectedCityAction.stateName,
+    };
+
+    setPersistedCityData(JSON.stringify(nextCity));
+    setActiveCity(nextCity);
+    sessionStorage.removeItem("selectedSegmentId");
+    sessionStorage.removeItem("selectedCityId");
+
+    toast({
+      title: selectedCityAction.storedCity ? "Cidade selecionada" : "Cidade pronta para baixar",
+      description: selectedCityAction.storedCity
+        ? `${selectedCityAction.cityName}/${selectedCityAction.stateName} está ativa para a avaliação.`
+        : `Ao entrar em aprimorar dados, vamos baixar ${selectedCityAction.cityName}/${selectedCityAction.stateName}.`,
+    });
+
+    navigate("/avaliacao/refinar-dados");
+  };
+
+  const handleGoToStep = (route: string) => {
+    if (!activeCity) {
+      toast({
+        title: "Selecione uma cidade primeiro",
+        description: "Defina a cidade desta avaliação antes de seguir para as etapas.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const routeAccess =
+      route === "/avaliacao/refinar-dados"
+        ? { module: "refinamento_dados_cidade" as const, allowViewer: false }
+        : route === "/avaliacao/escolher-estrutura" ||
+            route === "/avaliacao/avaliar-estrutura"
+          ? { module: "avaliacao_estrutura_cicloviaria" as const, allowViewer: false }
+          : { module: undefined, allowViewer: true };
+
+    if (!isAuthenticated) {
+      openLoginModal({
+        redirectTo: route,
+        title: "Entrar para acessar esta etapa",
+        description:
+          "Depois do login, você volta direto para a etapa selecionada da avaliação.",
+      });
+      return;
+    }
+
+    const allowed = canAccess({
+      module: routeAccess.module,
+      allowViewer: routeAccess.allowViewer,
+      state: activeCity.stateName,
+      city: activeCity.cityName,
+    });
+
+    if (!allowed) {
+      toast({
+        title: "Acesso não autorizado",
+        description:
+          "Sua conta está ativa, mas sem a permissão necessária para esta etapa e cidade.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    navigate(route);
+  };
+
+  const handleClearActiveCity = () => {
+    clearPersistedCityData();
+    sessionStorage.removeItem("selectedSegmentId");
+    sessionStorage.removeItem("selectedCityId");
+    setActiveCity(null);
+    setSelectedCityAction(null);
+    setSelectedStateId("");
+    setSelectedStateCode("");
+    setSelectedCityOption("");
+    setCities([]);
   };
 
   return (
     <div className="container py-8">
-      <div className="flex justify-between items-center mb-6">
-        <h2 className="text-2xl font-bold">
-          Avaliação de Infraestrutura Cicloviária
-        </h2>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={handleBackToStart}>
-            Voltar ao Início
+      <div className="mb-8 flex items-center justify-between">
+        <div>
+          <h1 className="mb-2 text-3xl font-bold">Avaliação</h1>
+          <p className="text-gray-600">
+            Selecione a cidade aqui. Se ela ainda não existir no banco, o download começa ao
+            entrar na etapa de aprimoramento.
+          </p>
+        </div>
+        <Button variant="outline" onClick={() => navigate("/")}>
+          Voltar ao Início
+        </Button>
+      </div>
+
+      <div className="mb-8 rounded-[24px] bg-background-grey p-6 shadow-md">
+        <div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
+          <div className="max-w-3xl space-y-3">
+            <h2 className="text-2xl font-semibold text-text-grey">Cidade da avaliação</h2>
+            <p className="leading-7 text-gray-700">
+              A escolha da cidade agora acontece nesta página. Depois disso, você segue para
+              aprimorar os dados, selecionar um trecho e ver os resultados da cidade.
+            </p>
+            {activeCity ? (
+              <div className="inline-flex max-w-fit items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-700">
+                <CheckCircle2 className="h-4 w-4" />
+                <span>
+                  Cidade ativa: {activeCity.cityName}, {activeCity.stateName}
+                </span>
+              </div>
+            ) : (
+              <div className="inline-flex max-w-fit items-center gap-2 rounded-full border border-amber-200 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-700">
+                <FileText className="h-4 w-4" />
+                <span>Escolha a cidade para habilitar o fluxo de avaliação.</span>
+              </div>
+            )}
+          </div>
+
+          <div className="w-full max-w-xl rounded-[24px] bg-white p-6 shadow-sm">
+            {isLoadingOptions ? (
+              <div className="flex items-center justify-center gap-3 py-10 text-sm text-gray-600">
+                <Loader2 className="h-5 w-5 animate-spin" />
+                <span>Carregando estados e cidades...</span>
+              </div>
+            ) : (
+              <>
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="space-y-2">
+                    <label htmlFor="estado-avaliacao" className="text-sm font-medium">
+                      Estado
+                    </label>
+                    <Select value={selectedStateId} onValueChange={handleSelectionStateChange}>
+                      <SelectTrigger id="estado-avaliacao">
+                        <SelectValue placeholder="Selecione um estado" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {availableStates.map((state) => (
+                          <SelectItem key={state.id} value={state.id.toString()}>
+                            {state.nome} - {state.sigla}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label htmlFor="cidade-avaliacao" className="text-sm font-medium">
+                      Cidade
+                    </label>
+                    <Select
+                      value={selectedCityOption}
+                      onValueChange={handleSelectionCityChange}
+                      disabled={isLoadingCities || !selectedStateId || cities.length === 0}
+                    >
+                      <SelectTrigger id="cidade-avaliacao">
+                        <SelectValue
+                          placeholder={
+                            isLoadingCities
+                              ? "Carregando cidades..."
+                              : cities.length === 0 && selectedStateId
+                                ? "Nenhuma cidade disponível"
+                                : "Selecione uma cidade"
+                          }
+                        />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {cities.map((city) => (
+                          <SelectItem key={city.id} value={city.id.toString()}>
+                            {city.nome}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                {selectedCityAction ? (
+                  <div className="mt-6 rounded-2xl border border-gray-200 bg-gray-50 p-4">
+                    <div className="space-y-1">
+                      <h3 className="font-semibold">
+                        {selectedCityAction.cityName}, {selectedCityAction.stateName}
+                      </h3>
+                      <p className="text-sm text-gray-600">
+                        Último download: {formatLastDownload(selectedCityAction.storedCity)}
+                      </p>
+                      <p className="text-sm text-gray-600">
+                        Status:{" "}
+                        {selectedCityAction.storedCity
+                          ? "dados já disponíveis para aprimoramento"
+                          : "cidade ainda não baixada"}
+                      </p>
+                    </div>
+
+                    <div className="mt-4 flex flex-col gap-3 sm:flex-row">
+                      <Button
+                        onClick={handleActivateCity}
+                        className="bg-ideciclo-blue hover:bg-blue-600"
+                      >
+                        {selectedCityAction.storedCity
+                          ? "Usar esta cidade e aprimorar dados"
+                          : "Selecionar cidade e baixar dados"}
+                      </Button>
+                      {activeCity ? (
+                        <Button variant="outline" onClick={handleClearActiveCity}>
+                          Limpar cidade ativa
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="mb-8 rounded-[24px] bg-background-grey p-6 shadow-md">
+        <p className="leading-7 text-gray-700">
+          O formulário IDECICLO deixa de ser uma etapa solta. Agora ele é acessado apenas depois
+          que um trecho é escolhido na etapa de seleção.
+        </p>
+        <div className="mt-4 flex flex-col gap-3 md:flex-row">
+          <Button
+            asChild
+            className="w-full bg-ideciclo-red text-white hover:bg-ideciclo-red/90 md:w-auto"
+          >
+            <a href={manualDownloadUrl} target="_blank" rel="noreferrer">
+              Baixar manual
+            </a>
+          </Button>
+          <Button asChild variant="outline" className="w-full md:w-auto">
+            <a href={formDownloadUrl} target="_blank" rel="noreferrer">
+              Baixar formulário
+            </a>
+          </Button>
+          <Button asChild variant="outline" className="w-full md:w-auto">
+            <a href={calcDownloadUrl} target="_blank" rel="noreferrer">
+              Ver cálculo do IDECICLO
+            </a>
           </Button>
         </div>
       </div>
 
-      {error && (
-        <Alert variant="destructive" className="mb-6">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Erro</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+        {etapas.map((etapa) => {
+          const IconComponent = etapa.icon;
+          const isDisabled = !activeCity;
 
-      <Card className="mb-6">
-        <CardHeader>
-          <div className="flex justify-between items-center">
-            <div>
-              <CardTitle>Selecionar cidade</CardTitle>
-              <CardDescription>
-                Selecione uma cidade e avalie os trechos cicloviários
-              </CardDescription>
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setIsCityCardVisible(!isCityCardVisible)}
+          return (
+            <button
+              key={etapa.id}
+              type="button"
+              aria-label={`Ir para ${etapa.title}`}
+              onClick={() => handleGoToStep(etapa.route)}
+              className="relative flex min-h-[200px] w-full flex-col justify-center rounded-[40px] p-6 text-center text-xl font-semibold tracking-wide shadow-md transition-transform duration-200 hover:-translate-y-0.5 active:translate-y-[1px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black disabled:cursor-not-allowed disabled:opacity-60"
+              style={{
+                background: etapa.color,
+                boxShadow: "0px 6px 8px 0px rgba(0, 0, 0, 0.25)",
+              }}
+              disabled={isDisabled}
             >
-              {isCityCardVisible ? (
-                <ChevronUp className="h-4 w-4" />
-              ) : (
-                <ChevronDown className="h-4 w-4" />
-              )}
-            </Button>
-          </div>
-        </CardHeader>
-        {isCityCardVisible && (
-          <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="state">Estado</Label>
-                <Select value={selectedState} onValueChange={handleStateChange}>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Selecione um estado" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {states.map((state) => (
-                      <SelectItem key={state.id} value={state.id}>
-                        {state.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              <div className="absolute left-1/2 top-[-3rem] -translate-x-1/2 rounded-full bg-white p-4 shadow-lg">
+                <IconComponent className="h-12 w-12" style={{ color: etapa.color }} />
               </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="city">Cidade</Label>
-                <Select
-                  value={selectedCityId}
-                  onValueChange={handleCityChange}
-                  disabled={!selectedState || cities.length === 0}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Selecione uma cidade" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {cities.map((city) => (
-                      <SelectItem key={city.id} value={city.id}>
-                        {city.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              <div className="mt-8">
+                <h3 className="mb-1 text-lg font-semibold">{etapa.title}</h3>
+                <h4 className="mb-2 text-xl font-bold">{etapa.subtitle}</h4>
+                <p className="text-sm leading-tight opacity-90">{etapa.description}</p>
               </div>
-            </div>
-          </CardContent>
-        )}
-      </Card>
+            </button>
+          );
+        })}
+      </div>
 
-      {isLoading && (
-        <div className="flex justify-center items-center py-20">
-          <div className="flex flex-col items-center gap-2">
-            <Loader2 className="h-10 w-10 animate-spin text-primary" />
-            <p>Carregando dados... Por favor aguarde.</p>
-          </div>
+      <div className="mt-12 text-center">
+        <div className="rounded-lg bg-gray-50 p-6">
+          <h3 className="mb-2 text-lg font-semibold">Como funciona?</h3>
+          <p className="mx-auto max-w-2xl text-gray-600">
+            Primeiro, escolha a cidade nesta página. Depois, revise os dados, selecione um trecho
+            e só então abra o formulário IDECICLO para avaliar a estrutura escolhida.
+          </p>
+          <p className="mt-4 text-sm font-medium text-gray-500">
+            Para uma melhor visualização, acesse pelo computador.
+          </p>
         </div>
-      )}
-
-      {!isLoading && selectedCity && segments.length > 0 && (
-        <div className="space-y-6">
-          <Card>
-            <CardHeader>
-              <div className="flex justify-between items-center">
-                <div>
-                  <CardTitle>
-                    {selectedCity.name}, {selectedCity.state}
-                  </CardTitle>
-                  <CardDescription>
-                    Trechos disponíveis para avaliação
-                  </CardDescription>
-                </div>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <EvaluationTableSortableWrapper
-                segments={segments}
-                showSortOptions={true}
-              />
-            </CardContent>
-          </Card>
-        </div>
-      )}
-
-      {!isLoading && selectedCity && segments.length === 0 && (
-        <Alert>
-          <AlertTitle>Nenhum segmento encontrado</AlertTitle>
-          <AlertDescription>
-            Não foram encontrados segmentos para esta cidade.
-          </AlertDescription>
-        </Alert>
-      )}
+      </div>
     </div>
   );
 };
